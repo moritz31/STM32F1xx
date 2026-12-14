@@ -195,6 +195,54 @@ static const io_stream_t *serial1Init(uint32_t baud_rate);
 
 #if SERIAL_PORT
 
+// On the guarded UART read DR after SR even for an overrun without RXNE.
+#if !USB_SERIAL_CDC && SERIAL_RX_STARTUP_GUARD_MS > 0
+#define UART_RX_FLAGS(instance) (USART_SR_RXNE | ((instance) == SERIAL_STREAM ? USART_SR_ORE : 0U))
+#else
+#define UART_RX_FLAGS(instance) USART_SR_RXNE
+#endif
+
+// A baud change can leave a correctly framed tail on a corrupt first burst.
+// Check for it before dispatching realtime commands on the command UART.
+static inline bool rx_buffer_byte (uint8_t instance, uint32_t sr, uint8_t data, enqueue_realtime_command_ptr handler)
+{
+#if !USB_SERIAL_CDC && SERIAL_RX_STARTUP_GUARD_MS > 0
+    static enum { AwaitingInput, Recovering, Streaming } state = AwaitingInput;
+    static uint32_t last_rx;
+
+    if(instance == SERIAL_STREAM && state != Streaming && handler == protocol_enqueue_realtime_command) {
+        uint32_t now = HAL_GetTick();
+        uint32_t gap = now - last_rx;
+        last_rx = now;
+
+        if(sr & (USART_SR_FE | USART_SR_NE | USART_SR_PE | USART_SR_ORE)) {
+            state = Recovering;
+            return false;
+        }
+
+        if(state == Recovering && gap < SERIAL_RX_STARTUP_GUARD_MS) {
+            // Keep valid stop controls responsive even during recovery.
+            switch(data) {
+                case CMD_RESET:
+                case CMD_STOP:
+                case CMD_FEED_HOLD:
+                case CMD_FEED_HOLD_LEGACY:
+                case CMD_SAFETY_DOOR:
+                case CMD_JOG_CANCEL:
+                case CMD_SOFT_ESTOP:
+                    handler(data);
+                    break;
+            }
+            return false;
+        }
+
+        state = Streaming; // Never time-filter an established stream.
+    }
+#endif
+
+    return (sr & USART_SR_RXNE) && !handler(data);
+}
+
 static bool uart_release (uint8_t instance);
 static const io_stream_status_t *get_uart_status (uint8_t instance);
 
@@ -546,7 +594,11 @@ static const io_stream_t *serialInit (uint32_t baud_rate)
 
         GPIO_InitStructure.Pin = (1<<UART0_RX_PIN);
         GPIO_InitStructure.Mode = GPIO_MODE_INPUT;
+#if !USB_SERIAL_CDC && SERIAL_RX_PULLUP && SERIAL_STREAM == 0
+        GPIO_InitStructure.Pull = GPIO_PULLUP;
+#else
         GPIO_InitStructure.Pull = GPIO_NOPULL;
+#endif
         HAL_GPIO_Init(UART0_RX_PORT, &GPIO_InitStructure);
 
         HAL_NVIC_SetPriority(UART0_IRQ, 1, 0);
@@ -562,9 +614,11 @@ static const io_stream_t *serialInit (uint32_t baud_rate)
 
 void UART0_IRQHandler (void)
 {
-    if(UART0->SR & USART_SR_RXNE) {
+    uint32_t sr = UART0->SR;
+
+    if(sr & UART_RX_FLAGS(0)) {
         uint8_t data = UART0->DR;
-        if(!enqueue_realtime_command(data)) {                   // Check and strip realtime commands...
+        if(rx_buffer_byte(0, sr, data, enqueue_realtime_command)) {
             uint16_t next_head = BUFNEXT(rxbuf.head, rxbuf);    // Get and increment buffer pointer
             if(next_head == rxbuf.tail)                         // If buffer full
                 rxbuf.overflow = 1;                             // flag overflow
@@ -808,7 +862,11 @@ static const io_stream_t *serial1Init (uint32_t baud_rate)
 
         GPIO_InitStructure.Pin = (1<<UART1_RX_PIN);
         GPIO_InitStructure.Mode = GPIO_MODE_INPUT;
+#if !USB_SERIAL_CDC && SERIAL_RX_PULLUP && SERIAL_STREAM == 1
+        GPIO_InitStructure.Pull = GPIO_PULLUP;
+#else
         GPIO_InitStructure.Pull = GPIO_NOPULL;
+#endif
         HAL_GPIO_Init(UART1_RX_PORT, &GPIO_InitStructure);
 
         HAL_NVIC_SetPriority(UART1_IRQ, 1, 0);
@@ -824,9 +882,11 @@ static const io_stream_t *serial1Init (uint32_t baud_rate)
 
 void UART1_IRQHandler (void)
 {
-    if(UART1->SR & USART_SR_RXNE) {
+    uint32_t sr = UART1->SR;
+
+    if(sr & UART_RX_FLAGS(1)) {
         uint8_t data = UART1->DR;
-        if(!enqueue_realtime_command1(data)) {                   // Check and strip realtime commands...
+        if(rx_buffer_byte(1, sr, data, enqueue_realtime_command1)) {
             uint16_t next_head = BUFNEXT(rxbuf1.head, rxbuf1);   // Get and increment buffer pointer
             if(next_head == rxbuf1.tail)                         // If buffer full
                 rxbuf1.overflow = 1;                             // flag overflow

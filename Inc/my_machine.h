@@ -34,6 +34,12 @@
 // Configuration
 // Uncomment to enable.
 
+//#define SERIAL_RX_PULLUP            1 // Bias a disconnected command RX pin high.
+
+// Hardware command UART only. After an initial RX error, ignore the rest of
+// the burst until this many millisecond ticks separate bytes. Off by default.
+//#define SERIAL_RX_STARTUP_GUARD_MS 2
+
 #ifndef USB_SERIAL_CDC
 #define USB_SERIAL_CDC            1 // Serial communication via native USB. Comment out for UART communication.
 #endif
